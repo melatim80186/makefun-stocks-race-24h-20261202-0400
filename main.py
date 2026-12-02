@@ -1,277 +1,294 @@
-"""Stocks-race v4: BREAKOUT + DIP + MICRO on xStocks minute bars.
-
-Three sleeves, one position per symbol, long only, $1,000 paper capital.
-Orders decided on one bar fill at the next bar's open (1-bar latency);
-a full-size round trip costs about 42 bps, so every entry must clear that.
-
-BREAKOUT (NVDAX, TSLAX): enter when the close is at least 5 bps above the
-trailing 300-minute (5-hour) high. The long lookback is the point: a 5-hour
-high only breaks when a real rally starts, while the choppy midday range
-never makes one. Exit at +300 bps take-profit, a 110 bps trailing stop from
-the peak since entry, or after 480 bars. 60-bar cooldown after an exit, so
-a take-profit exit is never chased straight back in at the same high.
-Size 50% of equity.
-
-DIP (NVDAX, TSLAX): enter 70 bps below the 120-bar exponential average;
-exit at the average plus 40 bps; stop 60 bps below the entry; give up after
-120 bars (a dip that never rebounds is a downtrend, not a dip). No entry in
-the last 140 bars, 60-bar cooldown, no entry before bar 120 (the 120-bar
-average is not warmed up before then), and no new entry while equity is
-below $990. Size 50% of equity. A DIP signal displaces an open MICRO lot
-in the same reply.
-
-MICRO (all four symbols): $5 entries 40 bps below the 60-bar exponential
-average, exit at +20 bps from the entry or -60 bps stop. This sleeve is
-load-bearing for the 20-trade bar: the big sleeves alone make only a
-handful of trades. It is near break-even by design and stays at $5.
-
-Everything is a pure function of the bars and fills seen so far: no clock,
-no environment, no randomness. Prices are handled in USDC (bar closes are
-integers at price_scale 7).
-"""
+# stocks-race v5 — 24h paper race, long only, Python 3.13 stdlib only.
+#
+# What it does, in plain words. Four sleeves, all on NVDAX and TSLAX only
+# (QQQX and SPYX never earn their keep: their drifts are slow and their dips
+# too shallow for any trigger that pays after fees).
+#
+#   BREAKOUT — the money sleeve. When a close prints at least 2 bps above the
+#     highest close of the previous 300 bars, buy half the equity. Ride it
+#     until it pays 300 bps over the fill, or pulls back 110 bps from its own
+#     peak, or 480 bars pass. Then rest 60 bars before the next breakout.
+#     The 2 bps buffer (down from 5) buys the breakout one bar earlier.
+#   DIP — buy half the equity when the close sits 70 bps or more under the
+#     120-bar exponential average, once that average has 120 bars behind it.
+#     Sell when the close climbs back to 40 bps over the average, or the
+#     price falls 60 bps under the fill, or 120 bars pass. No new dip in the
+#     last 140 bars of the race (the tail does not rebound), 60 bars rest
+#     after an exit, and never while equity is under $990.
+#   REBOUND — after a sharp 15-minute drop of 150 bps or more, buy half the
+#     equity. Sharp drops on this tape bounce; slow bleeds do not. Take
+#     100 bps, or a 60 bps pullback from the peak, or 60 bars — whichever
+#     comes first. No "wait for it to steady" rule: waiting costs the bounce.
+#   MICRO — five-dollar scalps that keep the trade count above the race bar.
+#     Buy $5 when the close is 40 bps under the 60-bar average; sell at the
+#     average, or 20 bps over the fill, or 60 bps under it, or 60 bars.
+#
+# One lot per symbol. A big sleeve (breakout, dip, rebound) may sell a held
+# micro lot and buy big in the same reply; a micro never fires while a big
+# lot is held. Big buys are sized to half the equity minus whatever the
+# symbol still holds minus one dollar, because the engine judges the weight
+# cap against the holding before this reply's sells land. Every order caps
+# slippage at 500 bps. All comparisons are integer basis-point math, so the
+# run is exactly reproducible.
+#
+# Wire: the kit shim owns stdin/stdout (agent-fun/bars-replay/v1). This file
+# only decides orders. It never reads the clock, the environment, or any
+# randomness, so two runs produce identical action logs.
 
 import os
 import sys
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor"))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                "vendor"))
 import makefun_bars
 
-SYMBOLS = ("NVDAX", "TSLAX", "QQQX", "SPYX")
-BIG = ("NVDAX", "TSLAX")
-TOTAL_BARS = 1440
-USD = 1_000_000
-MAX_SLIP = 500
+# --- race shape ---
+TOTAL_BARS = 1440          # 24h of 1-minute bars
+TRADE_SYMBOLS = ("NVDAX", "TSLAX")
+SLIPPAGE_BPS = 500
+ONE_DOLLAR = 1_000_000     # quote units
 
-BO_LOOKBACK = 300
-BO_BREAK_BPS = 5
-BO_TP_BPS = 300
+# --- breakout ---
+BO_LOOKBACK = 300          # bars of trailing high
+BO_TRIGGER_BPS = 2         # close must clear the high by this much
+BO_TAKE_BPS = 300
 BO_TRAIL_BPS = 110
-BO_MAXHOLD = 480
-BO_COOLDOWN = 60
+BO_MAX_HOLD = 480          # bars
+BO_REST = 60               # bars after a breakout exit
+BO_SHARE_BPS = 5000        # half the equity
 
-DIP_EMA = 120
-DIP_ENTRY_BPS = 70
-DIP_EXIT_BPS = 40
-DIP_STOP_BPS = 60
-DIP_MAXHOLD = 120
-DIP_TAIL = 140
-DIP_COOLDOWN = 60
-DIP_MIN_BAR = 120
-DIP_MIN_EQUITY = 990 * USD
+# --- dip ---
+DIP_EMA_BARS = 120
+DIP_ENTRY_BPS = 70         # close this far under the average
+DIP_EXIT_BPS = 40          # close this far over the average to sell
+DIP_STOP_BPS = 60          # under the fill price
+DIP_MAX_HOLD = 120
+DIP_MIN_BARS = 120         # average needs this much history
+DIP_TAIL_GUARD = 140       # no new dip in the last bars of the race
+DIP_REST = 60
+DIP_BRAKE = 990_000_000    # never dip while equity is under $990
+DIP_SHARE_BPS = 5000
 
-MICRO_EMA = 60
+# --- rebound ---
+REB_DROP_BPS = 150         # 15-minute fall that marks a bounce
+REB_TAKE_BPS = 100
+REB_TRAIL_BPS = 60
+REB_MAX_HOLD = 60
+REB_SHARE_BPS = 5000
+
+# --- micro ---
+MICRO_SIZE = 5_000_000    # $5
+MICRO_EMA_BARS = 60
 MICRO_DIP_BPS = 40
-MICRO_SIZE = 5 * USD
-MICRO_TP_BPS = 20
+MICRO_TAKE_BPS = 20
 MICRO_STOP_BPS = 60
+MICRO_MAX_HOLD = 60
 
 
-def _usd(raw_price):
-    return int(raw_price) / 10_000_000.0
+class _Lot:
+    """One open lot: which sleeve, where it filled, its peak, and how it exits."""
+    __slots__ = ("sleeve", "fill_price", "fill_bar", "peak",
+                 "take_bps", "trail_bps", "max_hold")
+
+    def __init__(self, sleeve, take_bps, trail_bps, max_hold):
+        self.sleeve = sleeve
+        self.fill_price = None
+        self.fill_bar = None
+        self.peak = None
+        self.take_bps = take_bps
+        self.trail_bps = trail_bps
+        self.max_hold = max_hold
 
 
-class Sym:
-    """Per-symbol history and open-position record."""
+class _SymbolBook:
+    """Per-symbol memory: closes, averages, the open lot, and rest timers."""
+    __slots__ = ("closes", "ema_fast", "ema_slow", "lot",
+                 "rest_breakout", "rest_dip")
 
     def __init__(self):
         self.closes = []
-        self.ema120 = None
-        self.ema60 = None
-        self.pos = None  # dict(sleeve, entry, peak, bar)
-        self.last_bo_exit = -10 ** 9
-        self.last_dip_exit = -10 ** 9
+        self.ema_fast = None
+        self.ema_slow = None
+        self.lot = None
+        self.rest_breakout = -10 ** 9
+        self.rest_dip = -10 ** 9
 
 
-class Bot:
-    def __init__(self):
-        self.syms = {s: Sym() for s in SYMBOLS}
-        self.pending_buy = {}  # client_id -> (symbol, sleeve)
+def _ema(prev, close, bars):
+    # Classic exponential average, alpha = 2 / (bars + 1), seeded on the
+    # first close seen. Integer math, truncated like the rest of the bot.
+    if prev is None:
+        return close
+    return prev + (2 * (close - prev)) // (bars + 1)
 
-    def on_hello(self, state):
-        pass
 
-    def on_batch(self, state, batch):
-        if state.warming_up:
-            # Warm-up batches build indicator history; any order decided
-            # on one is rejected, so send none.
-            self._ingest(batch)
-            return []
-        self._apply_fills(state, batch)
-        self._ingest(batch)
-        orders = []
-        sold = set()
-        cash_left = state.cash
-        # --- exits first ---
-        for s in SYMBOLS:
-            sym = self.syms[s]
-            if sym.pos is None:
-                continue
-            if self._exit_reason(state, s):
-                holding = state.positions.get(s)
-                if holding is not None and holding.qty > 0:
-                    orders.append({"side": "sell", "client_id": "s%d-%s" % (state.seq, s),
-                                   "symbol": s, "qty": str(holding.qty),
-                                   "max_slippage_bps": MAX_SLIP})
-                    sold.add(s)
-        # --- entries ---
-        for s in SYMBOLS:
-            if state.seq >= TOTAL_BARS - 1:
-                break
-            sym = self.syms[s]
-            close = state.close(s)
-            if close is None:
-                continue
-            close_usd = _usd(close)
-            big = self._big_signal(state, s, close_usd)
-            if big is not None:
-                sleeve, size = big
-                if sym.pos is not None:
-                    if sym.pos["sleeve"] == "MICRO" and s not in sold:
-                        # displace the micro lot: sell it, buy the big sleeve
-                        holding = state.positions.get(s)
-                        if holding is not None and holding.qty > 0:
-                            orders.append({"side": "sell", "client_id": "s%d-%s" % (state.seq, s),
-                                           "symbol": s, "qty": str(holding.qty),
-                                           "max_slippage_bps": MAX_SLIP})
-                            sold.add(s)
-                            size = min(size, cash_left, state.weight_room(s))
-                            if size >= USD:
-                                cid = "v4-%d-%s" % (state.seq, s)
-                                self.pending_buy[cid] = (s, sleeve)
-                                orders.append({"side": "buy", "client_id": cid,
-                                               "symbol": s, "notional_quote_units": str(size),
-                                               "max_slippage_bps": MAX_SLIP})
-                                cash_left -= size
-                    continue
-                if s in sold:
-                    continue
-                size = min(size, cash_left, state.weight_room(s))
-                if size >= USD:
-                    cid = "v4-%d-%s" % (state.seq, s)
-                    self.pending_buy[cid] = (s, sleeve)
-                    orders.append({"side": "buy", "client_id": cid,
-                                   "symbol": s, "notional_quote_units": str(size),
-                                   "max_slippage_bps": MAX_SLIP})
-                    cash_left -= size
-                continue
-            if sym.pos is None and s not in sold:
-                if close_usd <= sym.ema60 * (1 - MICRO_DIP_BPS / 10_000.0):
-                    size = min(MICRO_SIZE, cash_left, state.weight_room(s))
-                    if size >= USD:
-                        cid = "v4-%d-%s" % (state.seq, s)
-                        self.pending_buy[cid] = (s, "MICRO")
-                        orders.append({"side": "buy", "client_id": cid,
-                                       "symbol": s, "notional_quote_units": str(size),
-                                       "max_slippage_bps": MAX_SLIP})
-                        cash_left -= size
-        return orders
+_BOOKS = {s: _SymbolBook() for s in TRADE_SYMBOLS}
+# client_id -> _Lot waiting for its buy fill to land.
+_PENDING = {}
 
-    def _ingest(self, batch):
-        """Fold a batch's bars into history: closes, EMAs, position peaks."""
-        for bar in batch["bars"]:
-            s = bar["symbol"]
-            if s not in self.syms:
-                continue
-            sym = self.syms[s]
-            c = _usd(bar["c"])
-            sym.closes.append(c)
-            if sym.ema120 is None:
-                sym.ema120 = c
-                sym.ema60 = c
-            else:
-                a120 = 2.0 / (DIP_EMA + 1)
-                a60 = 2.0 / (MICRO_EMA + 1)
-                sym.ema120 = a120 * c + (1 - a120) * sym.ema120
-                sym.ema60 = a60 * c + (1 - a60) * sym.ema60
-            if sym.pos is not None and c > sym.pos["peak"]:
-                sym.pos["peak"] = c
 
-    def _apply_fills(self, state, batch):
-        """Record filled buys (entry price, sleeve, fill bar) and sells
-        (cooldowns). fill_bar/decided_bar are millisecond timestamps, not
-        bar indices, so the bar index is the current seq."""
-        for fill in batch.get("fills", []):
-            if fill.get("status") != "filled":
-                self.pending_buy.pop(fill.get("client_id", ""), None)
-                continue
-            s = fill["symbol"]
-            if s not in self.syms:
-                continue
-            cid = fill.get("client_id", "")
-            if cid.startswith("_"):
-                continue
-            sym = self.syms[s]
+def _absorb_fills(state, batch):
+    """Fold this batch's fills into the books. A filled buy opens its lot
+    (entry bar = this batch, the bar whose open filled it); a filled sell
+    closes it; a rejected buy is forgotten."""
+    for fill in batch["fills"]:
+        if fill["status"] != "filled":
             if fill["side"] == "buy":
-                sleeve = self.pending_buy.pop(cid, (s, "MICRO"))[1]
-                price = _usd(fill["price"])
-                sym.pos = {"sleeve": sleeve, "entry": price, "peak": price,
-                           "bar": state.seq}
-            else:
-                if sym.pos is not None:
-                    if sym.pos["sleeve"] == "BO":
-                        sym.last_bo_exit = state.seq
-                    elif sym.pos["sleeve"] == "DIP":
-                        sym.last_dip_exit = state.seq
-                    sym.pos = None
-
-    def _exit_reason(self, state, s):
-        sym = self.syms[s]
-        pos = sym.pos
-        raw_close = state.close(s)
-        if raw_close is None:
-            return None
-        close = _usd(raw_close)
-        seq = state.seq
-        if pos["sleeve"] == "BO":
-            if close >= pos["entry"] * (1 + BO_TP_BPS / 10_000.0):
-                return "bo_tp"
-            if close <= pos["peak"] * (1 - BO_TRAIL_BPS / 10_000.0):
-                return "bo_trail"
-            if seq - pos["bar"] >= BO_MAXHOLD:
-                return "bo_time"
-        elif pos["sleeve"] == "DIP":
-            if close >= sym.ema120 * (1 + DIP_EXIT_BPS / 10_000.0):
-                return "dip_exit"
-            if close <= pos["entry"] * (1 - DIP_STOP_BPS / 10_000.0):
-                return "dip_stop"
-            if seq - pos["bar"] >= DIP_MAXHOLD:
-                return "dip_time"
-        elif pos["sleeve"] == "MICRO":
-            if close >= pos["entry"] * (1 + MICRO_TP_BPS / 10_000.0):
-                return "micro_tp"
-            if close <= pos["entry"] * (1 - MICRO_STOP_BPS / 10_000.0):
-                return "micro_stop"
-        return None
-
-    def _big_signal(self, state, s, close_usd):
-        """Return (sleeve, size) for a big-sleeve entry, or None."""
-        if s not in BIG:
-            return None
-        sym = self.syms[s]
-        seq = state.seq
-        size = state.equity // 2
-        if seq >= BO_LOOKBACK and seq - sym.last_bo_exit >= BO_COOLDOWN:
-            hist = sym.closes[:-1]
-            trail = max(hist[-BO_LOOKBACK:])
-            if close_usd >= trail * (1 + BO_BREAK_BPS / 10_000.0):
-                return ("BO", size)
-        if (seq >= DIP_MIN_BAR and seq < TOTAL_BARS - DIP_TAIL
-                and seq - sym.last_dip_exit >= DIP_COOLDOWN
-                and state.equity >= DIP_MIN_EQUITY
-                and close_usd <= sym.ema120 * (1 - DIP_ENTRY_BPS / 10_000.0)):
-            return ("DIP", size)
-        return None
+                _PENDING.pop(fill["client_id"], None)
+            continue
+        sym = fill["symbol"]
+        if fill["side"] == "buy":
+            lot = _PENDING.pop(fill["client_id"], None)
+            if lot is not None and sym in _BOOKS:
+                lot.fill_price = int(fill["price"])
+                lot.fill_bar = state.seq
+                lot.peak = lot.fill_price
+                _BOOKS[sym].lot = lot
+        else:
+            if sym in _BOOKS:
+                _BOOKS[sym].lot = None
 
 
-BOT = Bot()
+def _big_buy(orders, state, sym, sleeve, take_bps, trail_bps, max_hold,
+             held_value):
+    """Buy half the equity minus what the symbol still holds minus a dollar.
+    Returns True when the order went out."""
+    notional = (state.equity * BO_SHARE_BPS) // 10000 - held_value - ONE_DOLLAR
+    if notional < ONE_DOLLAR or notional > state.cash:
+        notional = min(notional, state.cash)
+        if notional < ONE_DOLLAR:
+            return False
+    tag = "%s-%s-%d" % (sleeve, sym, state.seq)
+    orders.append({"side": "buy", "client_id": tag, "symbol": sym,
+                   "notional_quote_units": notional,
+                   "max_slippage_bps": SLIPPAGE_BPS})
+    _PENDING[tag] = _Lot(sleeve, take_bps, trail_bps, max_hold)
+    return True
+
+
+def _sell_all(orders, state, sym, qty):
+    orders.append({"side": "sell", "client_id": "X-%s-%d" % (sym, state.seq),
+                   "symbol": sym, "qty": qty,
+                   "max_slippage_bps": SLIPPAGE_BPS})
+
+
+def _exits_now(book, close, seq, ema_slow):
+    """True when the held lot's exit rule fires on this close."""
+    lot = book.lot
+    if close > lot.peak:
+        lot.peak = close
+    if lot.sleeve == "DIP":
+        if close * 10000 >= ema_slow * (10000 + DIP_EXIT_BPS):
+            return True
+        if close * 10000 <= lot.fill_price * (10000 - DIP_STOP_BPS):
+            return True
+        return seq - lot.fill_bar >= DIP_MAX_HOLD
+    if lot.sleeve == "MICRO":
+        # The micro's own average is tracked in the fast slot.
+        if close >= book.ema_fast:
+            return True
+        if close * 10000 >= lot.fill_price * (10000 + MICRO_TAKE_BPS):
+            return True
+        if close * 10000 <= lot.fill_price * (10000 - MICRO_STOP_BPS):
+            return True
+        return seq - lot.fill_bar >= MICRO_MAX_HOLD
+    # Breakout / rebound: take-profit, trailing stop, or time.
+    if close * 10000 >= lot.fill_price * (10000 + lot.take_bps):
+        return True
+    if lot.peak * (10000 - lot.trail_bps) >= close * 10000:
+        return True
+    return seq - lot.fill_bar >= lot.max_hold
+
+
+def _decide_symbol(state, sym, orders):
+    book = _BOOKS[sym]
+    closes = book.closes
+    if not closes:
+        return
+    close = closes[-1]
+    seq = state.seq
+    book.ema_fast = _ema(book.ema_fast, close, MICRO_EMA_BARS)
+    book.ema_slow = _ema(book.ema_slow, close, DIP_EMA_BARS)
+    held = state.positions.get(sym)
+    qty = held.qty if held is not None else 0
+    held_value = state.value(sym, qty) if qty else 0
+    lot = book.lot
+
+    # --- exits for a held lot ---
+    if lot is not None:
+        if _exits_now(book, close, seq, book.ema_slow):
+            if qty > 0:
+                _sell_all(orders, state, sym, qty)
+                if lot.sleeve == "BO":
+                    book.rest_breakout = seq
+                elif lot.sleeve == "DIP":
+                    book.rest_dip = seq
+            if lot.sleeve in ("BO", "DIP", "REB"):
+                # A fresh buy would break the weight cap against the lot
+                # that is still held until this sell fills. Wait a batch.
+                return
+            lot = None  # micro sold: a big sleeve may take its place
+        elif lot.sleeve != "MICRO":
+            return  # big lot held and happy: nothing to do
+
+    displacing = lot is not None  # only a micro can still be here
+
+    # --- breakout: close clears the trailing 300-bar high ---
+    if len(closes) > BO_LOOKBACK:
+        high = max(closes[-BO_LOOKBACK - 1:-1])
+        if (close * 10000 >= high * (10000 + BO_TRIGGER_BPS) and
+                seq - book.rest_breakout >= BO_REST):
+            if displacing and qty > 0:
+                _sell_all(orders, state, sym, qty)
+            if _big_buy(orders, state, sym, "BO", BO_TAKE_BPS, BO_TRAIL_BPS,
+                        BO_MAX_HOLD, held_value):
+                return
+
+    # --- dip: close far under the 120-bar average ---
+    if (len(closes) >= DIP_MIN_BARS and
+            close * 10000 <= book.ema_slow * (10000 - DIP_ENTRY_BPS) and
+            seq <= TOTAL_BARS - DIP_TAIL_GUARD - 1 and
+            seq - book.rest_dip >= DIP_REST and
+            state.equity >= DIP_BRAKE):
+        if displacing and qty > 0:
+            _sell_all(orders, state, sym, qty)
+        if _big_buy(orders, state, sym, "DIP", 0, 0, 0, held_value):
+            return
+
+    # --- rebound: a sharp 15-minute drop, bought at once ---
+    if len(closes) > 15:
+        fifteen_ago = closes[-16]
+        drop = (fifteen_ago - close) * 10000 // fifteen_ago
+        if drop >= REB_DROP_BPS:
+            if displacing and qty > 0:
+                _sell_all(orders, state, sym, qty)
+            if _big_buy(orders, state, sym, "REB", REB_TAKE_BPS,
+                        REB_TRAIL_BPS, REB_MAX_HOLD, held_value):
+                return
+
+    # --- micro: a five-dollar scalp under the fast average ---
+    if (lot is None and
+            close * 10000 <= book.ema_fast * (10000 - MICRO_DIP_BPS) and
+            MICRO_SIZE <= state.cash):
+        tag = "MICRO-%s-%d" % (sym, seq)
+        orders.append({"side": "buy", "client_id": tag, "symbol": sym,
+                       "notional_quote_units": MICRO_SIZE,
+                       "max_slippage_bps": SLIPPAGE_BPS})
+        _PENDING[tag] = _Lot("MICRO", MICRO_TAKE_BPS, MICRO_STOP_BPS,
+                             MICRO_MAX_HOLD)
 
 
 def on_batch(state, batch):
-    return BOT.on_batch(state, batch)
+    """One reply per batch: absorb fills, then decide per symbol."""
+    _absorb_fills(state, batch)
+    for bar in batch["bars"]:
+        sym = bar["symbol"]
+        if sym in _BOOKS:
+            _BOOKS[sym].closes.append(int(bar["c"]))
+    orders = []
+    for sym in TRADE_SYMBOLS:
+        _decide_symbol(state, sym, orders)
+    return orders
 
 
-def on_hello(state):
-    BOT.on_hello(state)
-
-
-makefun_bars.run(on_batch, on_hello=on_hello)
+makefun_bars.run(on_batch)
